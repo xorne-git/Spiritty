@@ -3255,6 +3255,18 @@ impl App {
             return;
         }
 
+        // Ctrl+Shift+C (when passed through by enhanced keyboard protocol): copy Markdown code block
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            if !self.copy_code_block() {
+                let lang = self.config.get_language();
+                self.set_toast(lang.t(I18nKey::ToastNoCodeBlockFound).to_string());
+            }
+            return;
+        }
+
         // Ctrl+Shift+V (fallback kept for emulators that let it through): attach an image.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && key.modifiers.contains(KeyModifiers::SHIFT)
@@ -3377,7 +3389,12 @@ impl App {
                 auto_prompt,
             } = capture.tick(shell_has_hooks)
             {
+                let needs_sigint = summary.contains("Aucune sortie capturée")
+                    || summary.trim_end().ends_with("\n>");
                 self.active_pty_tool = None;
+                if needs_sigint {
+                    let _ = self.pty_mut().write_all(b"\x03\r");
+                }
                 if auto_prompt {
                     self.record_command_result(command, summary);
                 }
@@ -3490,14 +3507,21 @@ impl App {
         if let Some(ref pending) = self.pending_tool_approval {
             return vec![pending.command.clone()];
         }
+        let mut seen_non_empty_assistant = false;
         for msg in self.messages.iter().rev() {
             if msg.role == MessageRole::User {
                 let trimmed = msg.content.trim_start();
-                if trimmed.starts_with("💻") || trimmed.starts_with("[RÉSULTAT DE L'EXÉCUTION") {
-                    // Previous proposals have already been executed
+                if trimmed.starts_with("💻")
+                    || trimmed.starts_with("[RÉSULTAT DE L'EXÉCUTION")
+                    || seen_non_empty_assistant
+                {
+                    // Previous proposals have already been executed or superseded by a newer turn
                     break;
                 }
             } else if msg.role == MessageRole::Assistant {
+                if !msg.content.trim().is_empty() {
+                    seen_non_empty_assistant = true;
+                }
                 let proposals = extract_all_command_proposals(&msg.content);
                 if !proposals.is_empty() {
                     return proposals;
@@ -3586,12 +3610,7 @@ impl App {
 
     pub fn all_passive_code_blocks(&self) -> Vec<String> {
         for msg in self.messages.iter().rev() {
-            if msg.role == MessageRole::User {
-                let trimmed = msg.content.trim_start();
-                if trimmed.starts_with("💻") || trimmed.starts_with("[RÉSULTAT DE L'EXÉCUTION") {
-                    break;
-                }
-            } else if msg.role == MessageRole::Assistant {
+            if msg.role == MessageRole::Assistant {
                 let blocks = extract_passive_code_blocks(&msg.content);
                 if !blocks.is_empty() {
                     return blocks;
@@ -3602,15 +3621,27 @@ impl App {
     }
 
     pub fn copy_code_block(&mut self) -> bool {
-        let blocks = self.all_passive_code_blocks();
+        let mut blocks = self.all_passive_code_blocks();
         if blocks.is_empty() {
-            // Fallback: if there are no passive code blocks, copy latest proposal or code block
-            return self.copy_command_by_index(0);
+            // Fallback: if there are no passive code blocks, look for any fenced code block
+            // in the most recent assistant message that has one (never `last_injected_cmd`).
+            for msg in self.messages.iter().rev() {
+                if msg.role == MessageRole::Assistant {
+                    let all_blocks = extract_all_code_blocks(&msg.content);
+                    if !all_blocks.is_empty() {
+                        blocks = all_blocks;
+                        break;
+                    }
+                }
+            }
+        }
+        if blocks.is_empty() {
+            return false;
         }
 
         let now = std::time::Instant::now();
         let target_idx = if let Some(last_time) = self.last_copied_code_time {
-            if now.duration_since(last_time).as_secs() < 2 && blocks.len() > 1 {
+            if now.duration_since(last_time).as_secs() < 5 && blocks.len() > 1 {
                 (self.last_copied_code_idx + 1) % blocks.len()
             } else {
                 0
@@ -3780,6 +3811,7 @@ impl App {
 
     fn handle_chat_key(&mut self, key: KeyEvent) {
         let is_ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::SHIFT)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'));
 
         // 1. If there is a pending tool execution approval, intercept decisions & natural phrases
@@ -5024,6 +5056,24 @@ pub fn repair_prematurely_closed_code_blocks(text: &str) -> String {
     // Auto-close any unclosed code block (odd number of ```)
     if !working.matches("```").count().is_multiple_of(2) {
         working.push_str("\n```\n");
+    } else if !working.trim_end().ends_with("```") {
+        // If the model emitted a trailing command closed only by orphan DSML/XML tags
+        // (`</parameter>`, `</function>`, `</｜｜DSML｜｜ parameter>`), strip the orphan tags
+        // and wrap the trailing shell paragraph into a proper ```bash block for clean UI rendering.
+        let normalized = crate::agent::tools::normalize_model_tool_markup(&working);
+        let (without_tags, had_tags) =
+            crate::agent::tools::strip_orphan_tool_closing_tags(&normalized);
+        if had_tags {
+            if let Some((before_para, last_para)) = without_tags.rsplit_once("\n\n") {
+                let last_trimmed = last_para.trim();
+                if !last_trimmed.is_empty()
+                    && !last_trimmed.contains("```")
+                    && is_executable_command_block("", last_trimmed)
+                {
+                    working = format!("{}\n\n```bash\n{}\n```\n", before_para, last_trimmed);
+                }
+            }
+        }
     }
 
     working
@@ -6042,6 +6092,16 @@ fn is_clean_command_line(line: &str) -> bool {
         || lower.starts_with("here is ")
         || lower.starts_with("this will ")
         || lower.starts_with("check ")
+        || lower.starts_with("bash:")
+        || lower.starts_with("-bash:")
+        || lower.starts_with("sh:")
+        || lower.starts_with("zsh:")
+        || lower.starts_with("fish:")
+        || lower.starts_with("dash:")
+        || lower.starts_with("syntax error")
+        || lower.starts_with("unexpected eof")
+        || lower.starts_with("erreur :")
+        || lower.starts_with("error:")
     {
         return false;
     }
@@ -7525,5 +7585,76 @@ mod tests {
             ensure_non_interactive_command("git commit -m 'update'"),
             "git commit -m 'update'"
         );
+    }
+
+    #[test]
+    fn quoted_shell_error_is_not_classified_as_executable_command() {
+        use super::is_executable_command_block;
+        assert!(!is_executable_command_block(
+            "",
+            "bash: -c: line 0: unexpected EOF while looking for matching `'"
+        ));
+        assert!(!is_executable_command_block(
+            "",
+            "sh: 1: Syntax error: Unterminated quoted string"
+        ));
+    }
+
+    #[tokio::test]
+    async fn passive_code_blocks_stay_copyable_after_command_execution_and_stale_proposals_do_not_leak() {
+        use super::{App, ChatMessage, MessageRole};
+
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(event_tx, 24, 80).expect("create app");
+
+        // Turn 1: Assistant outputs a passive code block (e.g. email draft / OAuth URL) AND a command
+        app.messages.push(ChatMessage {
+            role: MessageRole::Assistant,
+            content: "Voici le mail :\n\n```text\nObjet : Correctif CVE\nBonjour,\n```\n\n```bash\nsudo systemctl status apache2\n```".to_string(),
+            command_proposal: Some("sudo systemctl status apache2".to_string()),
+            attachments: Vec::new(),
+        });
+
+        // Turn 2: Command runs and Assistant replies without a new command
+        app.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: "💻 `sudo systemctl status apache2`".to_string(),
+            command_proposal: None,
+            attachments: Vec::new(),
+        });
+        app.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: "[RÉSULTAT DE L'EXÉCUTION DE LA COMMANDE 'sudo systemctl status apache2']:\nactive (running)".to_string(),
+            command_proposal: None,
+            attachments: Vec::new(),
+        });
+        app.messages.push(ChatMessage {
+            role: MessageRole::Assistant,
+            content: "Apache tourne normalement.".to_string(),
+            command_proposal: None,
+            attachments: Vec::new(),
+        });
+
+        // Passive code block from Turn 1 must STILL be found by all_passive_code_blocks()
+        let passive = app.all_passive_code_blocks();
+        assert_eq!(passive, vec!["Objet : Correctif CVE\nBonjour,".to_string()]);
+
+        // Stale command proposal must NOT be active anymore
+        assert!(app.all_command_proposals().is_empty());
+
+        // Turn 3: User says "ok je change de VPS" and Assistant replies with plain text (no command)
+        app.messages.push(ChatMessage {
+            role: MessageRole::User,
+            content: "ok j'ai changé de VPS".to_string(),
+            command_proposal: None,
+            attachments: Vec::new(),
+        });
+        app.messages.push(ChatMessage {
+            role: MessageRole::Assistant,
+            content: "Bien reçu, que veux-tu vérifier ?".to_string(),
+            command_proposal: None,
+            attachments: Vec::new(),
+        });
+        assert!(app.all_command_proposals().is_empty());
     }
 }

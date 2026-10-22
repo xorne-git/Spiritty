@@ -488,16 +488,15 @@ fn parse_tool_call_inner(text: &str) -> Option<ToolInvocation> {
         }
     }
 
-    // 4. XML / Function tags and direct JSON (e.g. DeepSeek/Qwen <tool_call> or <|tool_calls|>)
-    if let Some(tool) = parse_json_or_xml_tool_call(text) {
+    // 4. Normalize hybrid DSML / XML tool scaffolding first so both HTML-style and
+    //    fallback extractors see clean tags (e.g. `</｜｜DSML｜｜ parameter>` -> `</parameter>`).
+    let normalized = normalize_model_tool_markup(text);
+    if let Some(tool) = parse_html_style_tool_call(&normalized) {
         return Some(tool);
     }
 
-    // 5. GLM/Z.ai hybrid DSML scaffolding emitted as plain text, e.g.
-    //    `<｜｜DSML｜｜tool_calls><｜｜DSML｜｜invoke name="exec_command">…`
-    //    (fullwidth pipes U+FF5C). Normalized then parsed as HTML-style tags.
-    let normalized = normalize_model_tool_markup(text);
-    if let Some(tool) = parse_html_style_tool_call(&normalized) {
+    // 5. XML / Function tags, direct JSON, and trailing command recovery
+    if let Some(tool) = parse_json_or_xml_tool_call(&normalized) {
         return Some(tool);
     }
 
@@ -763,13 +762,15 @@ pub fn unwrap_reasoning_tags(text: &str) -> String {
     strip_residual_reasoning_tags(&out)
 }
 
-/// Normalizes the hybrid DSML tool scaffolding some GLM/Z.ai models emit as plain
-/// text (fullwidth pipes U+FF5C) into clean XML tags so the HTML-style extractor
-/// can read it: `<｜｜DSML｜｜invoke …>` becomes `<invoke …>`.
-fn normalize_model_tool_markup(text: &str) -> String {
+/// Normalizes the hybrid DSML tool scaffolding some GLM/Z.ai/DeepSeek models emit as plain
+/// text (fullwidth pipes U+FF5C, optional spaces after DSML markers) into clean XML tags so
+/// the HTML-style extractor can read it: `<｜｜DSML｜｜invoke …>` becomes `<invoke …>` and
+/// `</｜｜DSML｜｜ parameter>` becomes `</parameter>`.
+pub fn normalize_model_tool_markup(text: &str) -> String {
     let t = text.replace('\u{ff5c}', "|");
-    let t = t.replace("||DSML||", "");
-    let t = t.replace("|DSML|", "");
+    let t = t.replace("||DSML|| ", "").replace("||DSML||", "");
+    let t = t.replace("|DSML| ", "").replace("|DSML|", "");
+    let t = t.replace("</ ", "</").replace("< ", "<");
     // Stray markers around tags (e.g. `<|tool_calls>` leftovers).
     t.replace("<|", "<").replace("|>", ">")
 }
@@ -901,32 +902,215 @@ fn parse_json_or_xml_tool_call(text: &str) -> Option<ToolInvocation> {
     None
 }
 
-/// Recovers a command the model wrote without a recognized directive: the message ends
-/// with an unmatched backtick and its last paragraph is a (multi-line) executable shell
-/// block. Conservative by design — requires at least two shell lines, rejects properly
-/// fenced blocks, and reuses the same classifier as the command cards.
+/// Strips any trailing orphan tool closing tags (`</parameter>`, `</invoke>`, `</function>`,
+/// `</tool_call>`, `</tool_calls>`, `</calls>`, `</command>`) that some models (e.g.
+/// `deepseek-flash`) emit at the end of a raw shell block when they omit the opening tag.
+pub fn strip_orphan_tool_closing_tags(text: &str) -> (&str, bool) {
+    const CLOSING_TAGS: &[&str] = &[
+        "</parameter>",
+        "</invoke>",
+        "</function>",
+        "</tool_call>",
+        "</tool_calls>",
+        "</calls>",
+        "</command>",
+    ];
+    let mut cur = text.trim_end();
+    let mut stripped_any = false;
+    loop {
+        let mut matched = false;
+        for tag in CLOSING_TAGS {
+            if let Some(before) = cur.strip_suffix(tag) {
+                cur = before.trim_end();
+                stripped_any = true;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+    }
+    (cur, stripped_any)
+}
+
+fn starts_with_shell_command_token(line: &str) -> bool {
+    let first_tok = line
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == ';')
+        .next()
+        .unwrap_or("");
+    matches!(
+        first_tok,
+        "echo"
+            | "printf"
+            | "sudo"
+            | "ls"
+            | "cat"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "rg"
+            | "awk"
+            | "sed"
+            | "find"
+            | "head"
+            | "tail"
+            | "wc"
+            | "sort"
+            | "uniq"
+            | "cut"
+            | "tr"
+            | "stat"
+            | "file"
+            | "md5sum"
+            | "sha256sum"
+            | "ps"
+            | "pgrep"
+            | "top"
+            | "htop"
+            | "free"
+            | "df"
+            | "du"
+            | "uptime"
+            | "uname"
+            | "id"
+            | "whoami"
+            | "hostnamectl"
+            | "hostname"
+            | "systemctl"
+            | "journalctl"
+            | "service"
+            | "dpkg"
+            | "dpkg-query"
+            | "apt"
+            | "apt-get"
+            | "apt-cache"
+            | "dnf"
+            | "yum"
+            | "pacman"
+            | "apk"
+            | "ss"
+            | "netstat"
+            | "ip"
+            | "ifconfig"
+            | "ping"
+            | "dig"
+            | "nslookup"
+            | "curl"
+            | "wget"
+            | "ufw"
+            | "iptables"
+            | "nft"
+            | "fail2ban-client"
+            | "docker"
+            | "podman"
+            | "kubectl"
+            | "git"
+            | "tar"
+            | "gzip"
+            | "gunzip"
+            | "cp"
+            | "mv"
+            | "rm"
+            | "mkdir"
+            | "chmod"
+            | "chown"
+            | "ln"
+            | "touch"
+            | "cd"
+            | "pwd"
+            | "export"
+            | "env"
+            | "for"
+            | "while"
+            | "if"
+            | "test"
+            | "["
+            | "php"
+            | "python"
+            | "python3"
+            | "node"
+            | "npm"
+            | "cargo"
+            | "apache2ctl"
+            | "apachectl"
+            | "nginx"
+            | "ldd"
+            | "openssl"
+            | "gcc"
+    ) || first_tok.starts_with("/usr/")
+        || first_tok.starts_with("/bin/")
+        || first_tok.starts_with("/sbin/")
+        || first_tok.starts_with("/etc/")
+        || first_tok.starts_with("./")
+}
+
+/// Recovers a command the model wrote without a recognized opening directive:
+/// 1. The message ends with orphan closing tags (`</parameter>`, `</function>`, `</｜｜DSML｜｜ ...>`)
+///    or an unmatched single backtick `` ` ``.
+/// 2. Or the message ends with an unfenced multi-line shell script immediately following an
+///    introductory paragraph ending with `:` (`:\n\n`).
 fn recover_trailing_command_directive(text: &str) -> Option<ToolInvocation> {
     let trimmed = text.trim_end();
-    // A real fenced block ends with ``` — never treat that as a stray marker.
-    let without_tick = trimmed.strip_suffix('`')?;
-    if without_tick.ends_with("``") {
+    if trimmed.ends_with("```") {
         return None;
     }
 
-    // The command is the last paragraph (text after the last blank line).
-    let last_para = without_tick
-        .rsplit_once("\n\n")
-        .map(|(_, p)| p)
-        .unwrap_or(without_tick)
-        .trim();
+    let (without_xml, had_xml_close) = strip_orphan_tool_closing_tags(trimmed);
+    let (body, had_single_tick) = if !had_xml_close {
+        if let Some(without_tick) = without_xml.strip_suffix('`') {
+            if without_tick.ends_with("``") {
+                return None;
+            }
+            (without_tick.trim_end(), true)
+        } else {
+            (without_xml, false)
+        }
+    } else {
+        (without_xml, false)
+    };
+
+    let (before_para, last_para) = match body.rsplit_once("\n\n") {
+        Some((b, p)) => (b.trim_end(), p.trim()),
+        None => ("", body.trim()),
+    };
+
+    if last_para.contains("```") {
+        return None;
+    }
+
     let lines: Vec<&str> = last_para.lines().filter(|l| !l.trim().is_empty()).collect();
-    // A single inline-code token at the very end (`voici `ls``) is not a command.
-    if lines.len() < 2 || lines.len() > 16 {
+    if lines.is_empty() || lines.len() > 60 {
         return None;
     }
-    if !crate::app::is_executable_command_block("", last_para) {
-        return None;
+
+    if had_xml_close {
+        // Explicit XML/DSML closing tag (`</parameter>`, `</function>`, etc.): even 1 line is valid
+        // if it starts with a known shell token or passes the executable block classifier.
+        if !starts_with_shell_command_token(lines[0])
+            && !crate::app::is_executable_command_block("", last_para)
+        {
+            return None;
+        }
+    } else if had_single_tick {
+        // A single inline-code token at the very end (`voici `ls``) is not a command.
+        if lines.len() < 2 || !crate::app::is_executable_command_block("", last_para) {
+            return None;
+        }
+    } else {
+        // Completely unfenced multi-line shell block at the end of the message:
+        // Require at least 2 lines, preceded by a colon (`:`), starting with a known shell command,
+        // and passing `is_executable_command_block`.
+        if lines.len() < 2
+            || !before_para.ends_with(':')
+            || !starts_with_shell_command_token(lines[0])
+            || !crate::app::is_executable_command_block("", last_para)
+        {
+            return None;
+        }
     }
+
     let cleaned = crate::app::sanitize_proposed_command(last_para);
     if cleaned.is_empty() {
         return None;
@@ -1752,6 +1936,41 @@ mod tool_parse_tests {
                 assert!(!cmd.contains("Dès que"), "{cmd}");
             }
             other => panic!("expected RunCommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recovers_command_closed_only_by_orphan_dsml_or_xml_tags() {
+        // Live regression (VPS sessions): deepseek-flash omitted opening tags and closed with
+        // `</parameter>\n</function>` or `</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>`.
+        let dsml_text = "Je vérifie l'état actuel :\n\necho '=== A ===' ; sudo docker inspect filerise\nsudo docker ps -a | grep -i filerise</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+        match parse_tool_call(dsml_text) {
+            Some(ToolInvocation::RunCommand(cmd)) => {
+                assert!(cmd.contains("sudo docker inspect filerise"), "{cmd}");
+                assert!(!cmd.contains("DSML") && !cmd.contains("</parameter>"), "{cmd}");
+            }
+            other => panic!("expected RunCommand from orphan DSML tags, got {other:?}"),
+        }
+
+        let xml_text = "Je regarde les versions :\n\nhostnamectl 2>/dev/null\nphp -v 2>/dev/null | head -1</parameter>\n</function>";
+        match parse_tool_call(xml_text) {
+            Some(ToolInvocation::RunCommand(cmd)) => {
+                assert!(cmd.contains("hostnamectl"), "{cmd}");
+                assert!(!cmd.contains("</parameter>"), "{cmd}");
+            }
+            other => panic!("expected RunCommand from orphan XML tags, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recovers_unfenced_trailing_shell_script_after_colon() {
+        let text = "Je récupère et j'analyse la page :\n\ncurl -sL --max-time 40 \"https://example.com\" -o /tmp/page.html\necho \"=== Code HTTP ===\"\nwc -c /tmp/page.html";
+        match parse_tool_call(text) {
+            Some(ToolInvocation::RunCommand(cmd)) => {
+                assert!(cmd.starts_with("curl -sL"), "{cmd}");
+                assert!(cmd.contains("wc -c /tmp/page.html"), "{cmd}");
+            }
+            other => panic!("expected RunCommand from unfenced script, got {other:?}"),
         }
     }
 }

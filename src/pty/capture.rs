@@ -285,7 +285,13 @@ impl ToolCaptureSession {
             && elapsed_since_start >= Duration::from_millis(800)
             && (elapsed_since_last_output >= Duration::from_millis(3000) || remote_prompt_quiet);
 
-        let timeout_reached = elapsed_since_start >= Duration::from_secs(timeout_secs);
+        let stuck_continuation_prompt = !shell_has_hooks
+            && !is_waiting_interaction
+            && last_output_line.trim() == ">"
+            && elapsed_since_last_output >= Duration::from_millis(1500);
+
+        let timeout_reached =
+            elapsed_since_start >= Duration::from_secs(timeout_secs) || stuck_continuation_prompt;
 
         let mut clean_is_empty = false;
         if has_output_settled && !timeout_reached {
@@ -327,7 +333,7 @@ impl ToolCaptureSession {
                 self.truncated,
                 self.overflow_bytes,
                 self.decoded_text.len(),
-                "⚠️ Aucune sortie capturée : la commande a été injectée mais le terminal n'a rien renvoyé d'exploitable. Le shell distant n'était peut-être pas prêt, la session a pu être interrompue, ou la commande n'a produit ni sortie ni erreur. Vérifie l'état du terminal (invite visible ?) et relance une commande minimale (ex. `pwd`) si besoin.".to_string(),
+                "⚠️ Aucune sortie capturée : délai dépassé ou invite bloquée (signal Ctrl+C envoyé pour libérer le terminal). N'injecte PAS de commandes en rafale : réduis le périmètre de la commande (ex. `--since`, `-u`, `head`/`tail`) ou corrige la syntaxe avant de réessayer.".to_string(),
             );
 
             let command = self.command.clone();
@@ -632,7 +638,10 @@ pub fn build_capture_summary(
 /// Cleans captured PTY output by stripping ANSI colors, CRs, and prompt echoes.
 pub fn clean_pty_output(raw: &str, command: &str) -> String {
     let no_ansi = strip_ansi_sequences(raw);
-    let no_cr = no_ansi.replace('\r', "");
+    let no_cr = no_ansi
+        .replace('\r', "")
+        .replace("<spiritty:think>", "")
+        .replace("</spiritty:think>", "");
     let no_ctrl: String = no_cr
         .chars()
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')

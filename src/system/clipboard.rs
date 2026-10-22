@@ -1,16 +1,56 @@
 use std::io::{self, Write};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use crate::app::PendingImage;
 
 static CLIPBOARD_CHANNEL: OnceLock<Sender<String>> = OnceLock::new();
+static LAST_COPIED_TEXT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 /// Guards against stacking multiple concurrent paste reads when the clipboard manager
 /// hangs and the user hammers Ctrl+V: a second request while one is in flight is dropped.
 static PASTE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// Same guard for image pastes (Ctrl+Shift+V).
 static IMAGE_PASTE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn pipe_to_command(program: &str, args: &[&str], text: &str) -> bool {
+    if let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        return child.wait().map(|s| s.success()).unwrap_or(false);
+    }
+    false
+}
+
+fn write_native_clipboard(text: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut copied = false;
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            copied = pipe_to_command("wl-copy", &[], text);
+            let _ = pipe_to_command("wl-copy", &["--primary"], text);
+        }
+        if !copied
+            && std::env::var_os("DISPLAY").is_some()
+            && !pipe_to_command("xclip", &["-selection", "clipboard", "-i"], text)
+        {
+            let _ = pipe_to_command("xsel", &["--clipboard", "--input"], text);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = pipe_to_command("pbcopy", &[], text);
+    }
+}
 
 fn get_clipboard_sender() -> &'static Sender<String> {
     CLIPBOARD_CHANNEL.get_or_init(|| {
@@ -27,11 +67,21 @@ fn get_clipboard_sender() -> &'static Sender<String> {
                 };
 
                 while let Ok(text) = rx.recv() {
+                    write_native_clipboard(&text);
+
+                    let mut set_ok = false;
                     if let Some(ref mut cb) = clipboard {
-                        let _ = cb.set_text(text);
-                    } else if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(text);
-                        clipboard = Some(cb);
+                        if cb.set_text(text.clone()).is_ok() {
+                            set_ok = true;
+                        }
+                    }
+                    if !set_ok {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(text);
+                            clipboard = Some(cb);
+                        } else {
+                            clipboard = None;
+                        }
                     }
                 }
             });
@@ -63,11 +113,16 @@ pub fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Universal clipboard copy: uses persistent arboard for direct Wayland/X11 clipboard communication,
-/// plus ANSI OSC 52 escape sequences.
+/// Universal clipboard copy: uses persistent arboard and native CLI utilities (`wl-copy`/`xclip`/`pbcopy`)
+/// for direct Wayland/X11/macOS clipboard communication, plus ANSI OSC 52 escape sequences.
 pub fn copy_to_clipboard(text: &str) {
     if text.is_empty() {
         return;
+    }
+
+    // 0. Record in-process fallback cache immediately
+    if let Ok(mut guard) = LAST_COPIED_TEXT.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(text.to_string());
     }
 
     // 1. Send text to persistent background clipboard worker (keeps selection alive across the entire app session)
@@ -174,14 +229,6 @@ pub fn get_clipboard_text_timeout(timeout: std::time::Duration) -> Option<String
 }
 
 fn read_clipboard_text_blocking() -> Option<String> {
-    if let Ok(mut cb) = arboard::Clipboard::new() {
-        if let Ok(text) = cb.get_text() {
-            if !text.is_empty() {
-                return Some(text);
-            }
-        }
-    }
-
     #[cfg(target_os = "linux")]
     {
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -195,7 +242,18 @@ fn read_clipboard_text_blocking() -> Option<String> {
                 }
             }
         }
+    }
 
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        if let Ok(text) = cb.get_text() {
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
         if let Ok(output) = std::process::Command::new("xclip")
             .args(["-selection", "clipboard", "-o"])
             .output()
@@ -218,6 +276,16 @@ fn read_clipboard_text_blocking() -> Option<String> {
                     if !text.is_empty() {
                         return Some(text);
                     }
+                }
+            }
+        }
+    }
+
+    if let Some(lock) = LAST_COPIED_TEXT.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some(ref cached) = *guard {
+                if !cached.is_empty() {
+                    return Some(cached.clone());
                 }
             }
         }

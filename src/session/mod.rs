@@ -225,8 +225,10 @@ pub fn compact_chat_messages(messages: &[ChatMessage]) -> CompactedHistory {
     let recent_msgs = &cleaned_messages[split_idx..];
 
     let mut summary_points = Vec::new();
+    let mut deliverables: Vec<String> = Vec::new();
     for msg in older_msgs {
-        let trimmed = msg.content.trim();
+        let stripped = crate::agent::tools::strip_think_blocks(&msg.content);
+        let trimmed = stripped.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -273,9 +275,19 @@ pub fn compact_chat_messages(messages: &[ChatMessage]) -> CompactedHistory {
                         summary_points.push(format!("- 🧞 Résumé assistant : {}", snippet));
                     }
                 } else {
-                    let first_line = trimmed.lines().next().unwrap_or(trimmed);
+                    let first_line = trimmed
+                        .lines()
+                        .find(|l| !l.trim().is_empty() && *l != "---")
+                        .unwrap_or(trimmed);
                     let snippet = clean_summary_snippet(first_line, 120);
                     summary_points.push(format!("- 🧞 Résumé assistant : {}", snippet));
+
+                    // Preserve substantial text deliverables (drafted emails, reports, passive blocks)
+                    // so they remain accessible even after many subsequent tool turns.
+                    if trimmed.len() >= 250 {
+                        let excerpt = clean_summary_snippet(trimmed, 2000);
+                        deliverables.push(excerpt);
+                    }
                 }
             }
             MessageRole::System => {
@@ -309,7 +321,7 @@ pub fn compact_chat_messages(messages: &[ChatMessage]) -> CompactedHistory {
         summary_points
     };
 
-    let summary_text = if bounded_summary_points.is_empty() {
+    let mut summary_text = if bounded_summary_points.is_empty() {
         "Contexte précédent archivé et compacté.".to_string()
     } else {
         format!(
@@ -317,6 +329,24 @@ pub fn compact_chat_messages(messages: &[ChatMessage]) -> CompactedHistory {
             bounded_summary_points.join("\n")
         )
     };
+
+    if !deliverables.is_empty() {
+        let kept_deliverables: Vec<&str> = deliverables
+            .iter()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(String::as_str)
+            .collect();
+        summary_text.push_str(
+            "\n\nLivrables / textes rédigés plus tôt dans la session (conservés intégralement) :\n",
+        );
+        for (idx, d) in kept_deliverables.iter().enumerate() {
+            summary_text.push_str(&format!("\n--- Livrable #{} ---\n{}\n", idx + 1, d));
+        }
+    }
 
     // Replace older messages with a single summary message, followed by bounded recent messages
     let mut new_messages = Vec::new();
