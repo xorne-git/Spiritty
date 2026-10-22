@@ -17,6 +17,22 @@ This changelog follows the [Keep a Changelog](https://keepachangelog.com/fr/1.1.
 
 ---
 
+## v0.12.3 — 2026-10-22
+
+### Fixed
+- **Fiabilisation de la copie de pavés de code (`Alt+Shift+C` / `Ctrl+Shift+C`) et du presse-papier Wayland/X11** :
+  - **Préservation des pavés de code passifs après exécution d'une commande** : `all_passive_code_blocks` ne s'arrête plus aux messages d'exécution (`💻` / `[RÉSULTAT DE L'EXÉCUTION...]`), et `copy_code_block` ne retombe plus sur `last_injected_cmd` (qui copiait la dernière commande exécutée au lieu du pavé de code affiché). Ajout de la prise en charge directe de `Ctrl+Shift+C` en plus de `Alt+Shift+C`.
+  - **Écriture native `wl-copy` / `xclip` / `pbcopy` dans le presse-papier** : le worker de copie appelle désormais directement `wl-copy` sous Wayland (ainsi que `xclip`/`xsel` sous X11 et `pbcopy` sous macOS) en complément d'`arboard` et de la séquence `OSC 52`, avec cache mémoire interne de secours.
+- **Récupération des commandes malformées (`deepseek-flash`) et isolation des propositions obsolètes** :
+  - **Balises DSML / XML fermantes orphelines et blocs shell non encadrés** : normalisation des variantes `</｜｜DSML｜｜ parameter>` (avec espace) et extraction automatique des commandes terminées par `</parameter>`, `</invoke>`, `</function>` ou `</tool_call>` sans balise ouvrante, ainsi que des scripts shell multi-lignes non encadrés situés après deux-points (`:\n\n`).
+  - **Filtrage des erreurs shell citées et des propositions périmées** : les lignes d'erreur shell citées (`bash: -c: line 0: unexpected EOF...`) ne sont plus interprétées comme des commandes exécutables, et `all_command_proposals` ne remonte plus aux propositions des tours précédents lorsque la dernière réponse de l'assistant ne contient pas de commande.
+- **Dégagement automatique du terminal PTY en cas de timeout ou d'invite bloquée (`>`)** :
+  - Envoi automatique de `Ctrl+C` (`\x03\r`) au PTY lorsqu'une capture dépasse le délai maximal ou lorsque le shell distant reste figé sur une invite de continuation `>`, évitant l'empilement des commandes suivantes dans le tampon SSH.
+- **Compaction de session préservant les livrables et filtrage de `<spiritty:think>`** :
+  - Suppression systématique des blocs `<spiritty:think>` avant le résumé de compaction et dans les sorties capturées du terminal (`clean_pty_output`), et conservation intégrale des derniers livrables textuels de l'assistant (courriels rédigés, rapports) dans le contexte compacté.
+
+---
+
 ## v0.12.2 — 2026-10-08
 
 ### Added
