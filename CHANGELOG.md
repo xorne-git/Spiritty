@@ -15,6 +15,9 @@ This changelog follows the [Keep a Changelog](https://keepachangelog.com/fr/1.1.
 
 ## Unreleased
 
+### Changed
+- **Retrait de l'intégration au panneau des agents Omarchy** : suppression du collector `tools/omarchy-agent-usage-spiritty` et de l'installeur `tools/install-omarchy-integration.sh`, qui symlinkaient des artefacts dans `/usr/share/omarchy` (hors paquet, écrasés à chaque mise à jour d'Omarchy) et faisaient apparaître Spiritty dans le widget agents. L'application elle-même n'est pas affectée.
+
 ---
 
 ## v0.12.3 — 2026-10-22
@@ -36,7 +39,6 @@ This changelog follows the [Keep a Changelog](https://keepachangelog.com/fr/1.1.
 ## v0.12.2 — 2026-10-08
 
 ### Added
-- **Intégration au panneau des agents Omarchy** : le script `tools/install-omarchy-integration.sh` déploie de façon idempotente le collector `tools/omarchy-agent-usage-spiritty` (symlink vers `/usr/share/omarchy/bin/`), l'icône du panneau et le rafraîchissement des métriques d'usage (coût, tokens, contexte). Spiritty apparaît désormais dans le widget agents d'Omarchy aux côtés des autres assistants.
 - **Raccourcis de copie et d'exécution rapide des commandes et snippets (`Alt+Shift+1..9`, `Alt+C`, `Alt+X`, `Alt+Shift+C`)** :
   - **Copie directe des commandes dans le presse-papier (`Alt+Shift+1..9` / `Alt+C` / `Alt+Shift+X`)** : permet de copier instantanément la commande proposée correspondante (`Alt+Shift+1..9` ou symboles de rangée supérieure AZERTY/QWERTY) ou la première proposition (`Alt+Shift+X`) dans le presse-papier (Wayland, X11 et séquence OSC 52 pour les sessions SSH distantes). Un toast de notification confirme la copie avec un aperçu de la commande (`📋 Commande #N copiée : <preview>`).
   - **Raccourci unique pour copier les pavés de code (`Alt+Shift+C`)** : permet de copier instantanément le contenu des blocs de code passifs (scripts Python/Bash, configs YAML/TOML/JSON, Rust, etc.) sans interférer avec les cartes de commandes exécutables. En présence de plusieurs pavés de code dans la même réponse, des appuis successifs sur `Alt+Shift+C` cyclent tour à tour sur chaque bloc (`📋 Code #1/2 copié : <preview>`). Chaque pavé de code Markdown fermé affiche un badge dédié `[ Alt + Shift + C ] Copier le code` aligné sur le pied de cadre.
