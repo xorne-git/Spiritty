@@ -11,8 +11,8 @@ pub const PASSWORD_WINDOW_BYTES: usize = 512;
 /// Extended timeout cap when an interactive prompt is detected (120 seconds).
 pub const PASSWORD_WAIT_HARD_CAP_SECS: u64 = 120;
 
-/// Default hard timeout for command capture when no sentinel arrives (45 seconds).
-pub const DEFAULT_CAPTURE_TIMEOUT_SECS: u64 = 45;
+/// Default hard timeout for command capture when no sentinel arrives (90 seconds).
+pub const DEFAULT_CAPTURE_TIMEOUT_SECS: u64 = 90;
 
 /// Appends a debug message to `/tmp/spiritty_capture.log` if enabled.
 pub fn capture_debug(msg: &str) {
@@ -248,6 +248,34 @@ impl ToolCaptureSession {
         }
     }
 
+    /// Computes the effective timeout for this capture session based on the command type.
+    pub fn effective_timeout_secs(&self, is_waiting_interaction: bool) -> u64 {
+        if is_waiting_interaction {
+            return PASSWORD_WAIT_HARD_CAP_SECS;
+        }
+        let lower = self.command.to_lowercase();
+        if lower.contains("apt-get")
+            || lower.contains("apt ")
+            || lower.contains("dpkg")
+            || lower.contains("mysqldump")
+            || lower.contains("pg_dump")
+            || lower.contains("tar ")
+            || lower.contains("rsync ")
+            || lower.contains("composer ")
+            || lower.contains("npm ")
+            || lower.contains("cargo ")
+            || lower.contains("make")
+            || lower.contains("debuild")
+            || lower.contains("timeout 90")
+            || lower.contains("timeout 120")
+            || lower.contains("timeout 180")
+        {
+            180
+        } else {
+            DEFAULT_CAPTURE_TIMEOUT_SECS
+        }
+    }
+
     /// Inspects timeouts, silence settle, and prompt remnant heuristics on clock ticks.
     pub fn tick(&mut self, shell_has_hooks: bool) -> TickOutcome {
         let elapsed_since_start = self.start_time.elapsed();
@@ -261,10 +289,7 @@ impl ToolCaptureSession {
             Some(InteractionKind::Password) | Some(InteractionKind::Confirmation)
         );
 
-        let mut timeout_secs = DEFAULT_CAPTURE_TIMEOUT_SECS;
-        if is_waiting_interaction {
-            timeout_secs = PASSWORD_WAIT_HARD_CAP_SECS;
-        }
+        let timeout_secs = self.effective_timeout_secs(is_waiting_interaction);
 
         let last_output_line =
             strip_ansi_sequences(char_safe_tail(&self.decoded_text, PASSWORD_WINDOW_BYTES))
@@ -283,11 +308,11 @@ impl ToolCaptureSession {
             && !is_waiting_interaction
             && !self.decoded_text.is_empty()
             && elapsed_since_start >= Duration::from_millis(800)
-            && (elapsed_since_last_output >= Duration::from_millis(3000) || remote_prompt_quiet);
+            && (remote_prompt_quiet || elapsed_since_last_output >= Duration::from_secs(30));
 
         let stuck_continuation_prompt = !shell_has_hooks
             && !is_waiting_interaction
-            && last_output_line.trim() == ">"
+            && (last_output_line.trim() == ">" || last_output_line.trim().starts_with("> "))
             && elapsed_since_last_output >= Duration::from_millis(1500);
 
         let timeout_reached =
@@ -323,10 +348,13 @@ impl ToolCaptureSession {
                 self.truncated,
                 is_waiting_interaction
             ));
-            let clean_output = match &self.clean_cache {
+            let mut clean_output = match &self.clean_cache {
                 Some((l, s)) if *l == self.decoded_text.len() => s.clone(),
                 _ => clean_pty_output(&self.decoded_text, &self.command),
             };
+            if timeout_reached && !clean_output.is_empty() {
+                clean_output.push_str("\n⚠️ [Délai d'exécution dépassé ou invite bloquée : signal Ctrl+C envoyé pour libérer le terminal après cette sortie partielle.]");
+            }
             let final_summary = build_capture_summary(
                 0,
                 clean_output,
@@ -503,22 +531,42 @@ pub fn is_prompt_remnant(line: &str) -> bool {
     if t.is_empty() {
         return true;
     }
+    // A bash PS2 continuation prompt is NEVER a completed command prompt
+    if t.starts_with("> ") || t == ">" || t.starts_with(">>") {
+        return false;
+    }
     // Single decorative prompt symbol (e.g. `∙`, `❯`, `➜`, `λ`, `›`, `±`)
     if t.chars().count() <= 2 && t.chars().all(|c| "∙•·❯➜λ›±◆✗✔".contains(c)) {
         return true;
     }
     // Standard shell prompt: user@host:path…$ / host:~# / host:/path> (short, ends with a marker).
-    // Also matches git-aware prompts like `[user@host:path] branch(+0/-7) ±`.
-    let ends_marker = t.ends_with('$')
-        || t.ends_with('#')
-        || t.ends_with('>')
-        || t.ends_with('%')
-        || t.ends_with('❯')
+    // Also matches git-aware prompts like `[user@host:path] branch(+0/-7) ±` or Starship `Spiritty main ❯`.
+    let ends_decorative = t.ends_with('❯')
         || t.ends_with('➜')
         || t.ends_with('λ')
-        || t.ends_with('±');
-    if ends_marker && t.len() <= 96 && (t.contains(':') || t.contains('~') || t.contains('@')) {
-        return true;
+        || t.ends_with('±')
+        || t.ends_with('›');
+    let ends_ascii = t.ends_with('$') || t.ends_with('#') || t.ends_with('>') || t.ends_with('%');
+    let ends_marker = ends_decorative || ends_ascii;
+
+    if ends_marker && t.len() <= 96 {
+        if ends_decorative || t.contains(':') || t.contains('~') || t.contains('@') {
+            return true;
+        }
+        if t.starts_with('[') || t.starts_with('(') {
+            return true;
+        }
+        // Bare prompts: `bash-5.1$`, `sh-4.2#`, `bento$`, `myserver#`, `$`, `#`, `%`
+        let without_marker = t
+            .trim_end_matches(['$', '#', '>', '%', '❯', '➜', 'λ', '±', '›'])
+            .trim();
+        if without_marker.is_empty()
+            || without_marker
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        {
+            return true;
+        }
     }
     false
 }
@@ -667,21 +715,74 @@ pub fn clean_pty_output(raw: &str, command: &str) -> String {
             && !lower.starts_with("--more--")
     });
 
+    // 1. Strip leading `bash -c '...'` echo lines, including any multiline `> ...` continuation lines
     if let Some(first) = lines.first() {
         let first_t = first.trim();
-        let cmd_t = command.trim();
-        if first_t == cmd_t
-            || first_t.starts_with(cmd_t)
-            || (first_t.contains(cmd_t)
-                && (first_t.contains("printf '\\033]777") || first_t.contains("printf '\\e]777")))
-            || (first_t.ends_with(cmd_t) && first_t.len() <= cmd_t.len() + 10)
-        {
-            lines.remove(0);
+        if first_t.contains("bash -c '") || first_t.starts_with("bash -c '") {
+            // Check if this bash -c has its closing quote on a subsequent line
+            let mut close_idx = None;
+            for (idx, line) in lines.iter().enumerate() {
+                let lt = line.trim();
+                if idx == 0 {
+                    let after_open = lt.split("bash -c '").nth(1).unwrap_or("");
+                    if after_open.ends_with('\'') && !after_open.ends_with(r"\'") && after_open.len() > 1 {
+                        close_idx = Some(0);
+                        break;
+                    }
+                } else if lt.ends_with('\'') && !lt.ends_with(r"\'") {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+            if let Some(c_idx) = close_idx {
+                lines.drain(..=c_idx);
+            } else {
+                lines.remove(0);
+            }
         }
     }
 
+    // 2. Strip leading multiline command lines and continuation prompt lines (`> ...`)
+    let cmd_lines: Vec<&str> = command
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let mut cmd_idx = 0;
+    while !lines.is_empty() && cmd_idx < cmd_lines.len() {
+        let first_t = lines[0].trim();
+        let target_cmd = cmd_lines[cmd_idx];
+
+        let matched = first_t == target_cmd
+            || first_t.starts_with(target_cmd)
+            || first_t.ends_with(target_cmd)
+            || (first_t.starts_with("> ") && first_t[2..].trim() == target_cmd)
+            || (first_t.starts_with('>') && first_t[1..].trim() == target_cmd);
+
+        if matched {
+            lines.remove(0);
+            cmd_idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    // 3. Subsequence / single-line fuzzy match fallback
     let cmd_t = command.trim();
     if !cmd_t.is_empty() {
+        if let Some(first) = lines.first() {
+            let first_t = first.trim();
+            if first_t == cmd_t
+                || first_t.starts_with(cmd_t)
+                || (first_t.contains(cmd_t)
+                    && (first_t.contains("printf '\\033]777") || first_t.contains("printf '\\e]777")))
+                || (first_t.ends_with(cmd_t) && first_t.len() <= cmd_t.len() + 10)
+            {
+                lines.remove(0);
+            }
+        }
+
         if let Some(first) = lines.first() {
             let first_t = first.trim();
             let fold =
@@ -819,5 +920,20 @@ mod tests {
 
         let msg = rx.blocking_recv().unwrap();
         assert!(msg.contains("interrompue"));
+    }
+
+    #[test]
+    fn test_is_prompt_remnant_multibyte_utf8_no_panic() {
+        assert!(is_prompt_remnant("main ❯"));
+        assert!(is_prompt_remnant("Spiritty main  ❯"));
+        assert!(is_prompt_remnant("➜  Spiritty git:(main) ❯"));
+        assert!(is_prompt_remnant("user@host:~/proj$"));
+        assert!(is_prompt_remnant("root@vps:~#"));
+        assert!(is_prompt_remnant("bash-5.1$"));
+        assert!(is_prompt_remnant("❯"));
+        assert!(is_prompt_remnant("λ"));
+        assert!(!is_prompt_remnant("> "));
+        assert!(!is_prompt_remnant(">"));
+        assert!(!is_prompt_remnant("normal output text"));
     }
 }

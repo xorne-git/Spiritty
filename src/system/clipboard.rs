@@ -24,13 +24,14 @@ fn pipe_to_command(program: &str, args: &[&str], text: &str) -> bool {
     {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes());
+            let _ = stdin.flush();
         }
         return child.wait().map(|s| s.success()).unwrap_or(false);
     }
     false
 }
 
-fn write_native_clipboard(text: &str) {
+fn write_native_clipboard(text: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
         let mut copied = false;
@@ -42,14 +43,18 @@ fn write_native_clipboard(text: &str) {
             && std::env::var_os("DISPLAY").is_some()
             && !pipe_to_command("xclip", &["-selection", "clipboard", "-i"], text)
         {
-            let _ = pipe_to_command("xsel", &["--clipboard", "--input"], text);
+            copied = pipe_to_command("xsel", &["--clipboard", "--input"], text);
         }
+        return copied;
     }
 
     #[cfg(target_os = "macos")]
     {
-        let _ = pipe_to_command("pbcopy", &[], text);
+        return pipe_to_command("pbcopy", &[], text);
     }
+
+    #[allow(unreachable_code)]
+    false
 }
 
 fn get_clipboard_sender() -> &'static Sender<String> {
@@ -67,20 +72,25 @@ fn get_clipboard_sender() -> &'static Sender<String> {
                 };
 
                 while let Ok(text) = rx.recv() {
-                    write_native_clipboard(&text);
+                    let native_ok = write_native_clipboard(&text);
 
-                    let mut set_ok = false;
-                    if let Some(ref mut cb) = clipboard {
-                        if cb.set_text(text.clone()).is_ok() {
-                            set_ok = true;
+                    // Only fall back to arboard if native CLI clipboard (wl-copy, xclip, xsel, pbcopy)
+                    // was not available or failed. On Wayland in particular, running arboard concurrently
+                    // with wl-copy would cancel the background wl-copy daemon and corrupt the selection.
+                    if !native_ok {
+                        let mut set_ok = false;
+                        if let Some(ref mut cb) = clipboard {
+                            if cb.set_text(text.clone()).is_ok() {
+                                set_ok = true;
+                            }
                         }
-                    }
-                    if !set_ok {
-                        if let Ok(mut cb) = arboard::Clipboard::new() {
-                            let _ = cb.set_text(text);
-                            clipboard = Some(cb);
-                        } else {
-                            clipboard = None;
+                        if !set_ok {
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(text);
+                                clipboard = Some(cb);
+                            } else {
+                                clipboard = None;
+                            }
                         }
                     }
                 }

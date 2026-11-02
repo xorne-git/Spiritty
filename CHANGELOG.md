@@ -15,6 +15,26 @@ This changelog follows the [Keep a Changelog](https://keepachangelog.com/fr/1.1.
 
 ## Unreleased
 
+### Fixed
+- **Isolation et fiabilité du presse-papier Wayland (`wl-copy`) et du collage (`Ctrl+Shift+V`)** :
+  - **Priorité exclusive aux utilitaires natifs (`wl-copy`) sans écrasement par arboard** : `write_native_clipboard` retourne désormais un booléen et n'invoque `arboard` qu'en repli si les utilitaires natifs (`wl-copy`, `xclip`/`xsel`, `pbcopy`) sont absents ou échouent, évitant que le thread data-control d'`arboard` n'invalide immédiatement le démon `wl-copy` sous Wayland / Hyprland. `pipe_to_command` vide explicitement son tampon (`flush()`) avant fermeture.
+  - **Collage de texte et images unifié avec `Ctrl+Shift+V`** : `Ctrl+Shift+V` utilise désormais la lecture intelligente globale (`spawn_smart_paste_request`) au lieu d'être restreint exclusivement aux images, permettant de coller immédiatement du texte copié dans le PTY ou le chat sans blocage.
+- **Résolution des blocages et gels du shell / PTY en session distante SSH** :
+  - **Découpage UTF-8 sûr sur les invites décoratives (`is_prompt_remnant`)** : remplacement du découpage par indice d'octet (`t[..t.len() - 1]`) par `trim_end_matches`, corrigeant une panique sur les symboles d'invite multi-octets (`❯`, `➜`, `λ`, `±`, `›`) tels que ceux utilisés par Starship et Zsh.
+  - **Délai de stabilisation fiabilisé sur les invites distantes** : le détecteur de fin d'exécution (`has_output_settled`) n'assimile plus 3 secondes de silence à la fin d'une commande sans présence confirmée d'une invite de shell (`PS1`), empêchant les captures de se terminer prématurément alors qu'un script distant est toujours en cours d'exécution.
+  - **Interruption systématique (`Ctrl+C`) en cas de timeout avec sortie partielle** : `on_tick` transmet désormais le signal d'interruption `\x03\r` dès qu'un timeout de capture survient, y compris si le processus avait déjà commencé à émettre des lignes de sortie, garantissant qu'un utilitaire bloqué (ex. `grep` attendant l'entrée standard ou service inaccessible) ne gèle plus la boucle d'événements du terminal.
+  - **Nettoyage et assemblage préservé des scripts multi-lignes** : `clean_multiline_command` fusionne correctement les continuations de ligne avec antislash (`\`) avant concaténation, préserve les redirections d'entrée (`</dev/null`) et les tuyaux, et sépare les commandes de diagnostic par `; ` au lieu de `&&` pour éviter qu'un simple code de retour non-zéro (ex. `grep` ne trouvant aucun résultat) n'annule l'intégralité des vérifications suivantes.
+  - **Délai de garde étendu pour les opérations lourdes** : passage du délai par défaut à 90 s et jusqu'à 180 s pour les gestionnaires de paquets (`apt-get`, `dpkg`), les opérations de sauvegarde / compression (`mysqldump`, `tar`) et les commandes temporisées.
+
+### Improved
+- **Ergonomie du lancement des commandes proposées par le modèle (`Entrée` vs `Alt+1` / `Alt+2`)** :
+  - **Exécution directe par `Entrée` lorsqu'une seule proposition est active** : si le modèle ne propose qu'une seule commande, la touche `Entrée` (depuis le champ de chat vide) lance immédiatement la commande dans le terminal PTY, et le bouton d'action affiche désormais `[ Entrée ] Exécuter` (ou `[ Enter ] Execute`). `Alt+1` reste utilisable comme alias.
+  - **Distinction claire lors de propositions multiples** : dès que le modèle propose au moins deux options, les boutons d'action basculent automatiquement sur `[ Alt + 1 ] Exécuter`, `[ Alt + 2 ] Exécuter`, etc., et l'appui sur `Entrée` affiche un toast rappelant de faire un choix avec `Alt+1` à `Alt+N`.
+- **Rendu dynamique et habillage des tableaux Markdown dans le panneau de chat** :
+  - **Utilisation intégrale de la largeur du panneau** : les colonnes de tableaux exploitent désormais l'espace disponible dans le panneau de chat au lieu d'être plafonnées arbitrairement à 30 colonnes.
+  - **Retour à la ligne automatique des cellules (`wrap_cell_text`)** : le texte long dans les cellules est découpé intelligemment par mot sur plusieurs lignes plutôt que tronqué de façon agressive avec des points de suspension (`…`).
+  - **Alignement strict des bordures et prise en compte des émojis et styles** : calcul exact de la largeur visuelle des cellules basé sur les spans formatés et les glyphes larges (`✅`, `❌`), éliminant tout décalage des délimiteurs verticaux (`│`) et horizontaux (`├─`, `┼─`, `┤`).
+
 ### Changed
 - **Retrait de l'intégration au panneau des agents Omarchy** : suppression du collector `tools/omarchy-agent-usage-spiritty` et de l'installeur `tools/install-omarchy-integration.sh`, qui symlinkaient des artefacts dans `/usr/share/omarchy` (hors paquet, écrasés à chaque mise à jour d'Omarchy) et faisaient apparaître Spiritty dans le widget agents. L'application elle-même n'est pas affectée.
 

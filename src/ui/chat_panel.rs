@@ -1264,6 +1264,32 @@ fn render_markdown_blocks(
     card_counter: &mut usize,
     suppress_command: Option<&str>,
 ) {
+    let total_cards = {
+        let mut count = 0usize;
+        let mut rem = text;
+        while let Some((_, tag, code_rest)) = crate::app::find_opening_code_fence(rem) {
+            if let Some(end_idx) = crate::app::find_closing_code_fence(code_rest) {
+                let code_content = code_rest[..end_idx].trim();
+                if crate::app::is_executable_command_block(tag, code_content) {
+                    let is_dup = suppress_command
+                        .map(|pending| pending.trim() == code_content.trim())
+                        .unwrap_or(false);
+                    if !is_dup {
+                        count += 1;
+                    }
+                }
+                let after = &code_rest[end_idx + 3..];
+                rem = after
+                    .strip_prefix('\n')
+                    .or_else(|| after.strip_prefix("\r\n"))
+                    .unwrap_or(after);
+            } else {
+                break;
+            }
+        }
+        count
+    };
+
     let repaired = crate::app::repair_prematurely_closed_code_blocks(text);
     let mut remaining = repaired.as_str();
 
@@ -1272,7 +1298,7 @@ fn render_markdown_blocks(
     {
         let text_before = &remaining[..start_idx];
         if !text_before.trim().is_empty() {
-            render_text_lines(text_before, lines, leading_prefix.take());
+            render_text_lines(text_before, panel_width, lines, leading_prefix.take());
             push_blank_line(lines);
         }
 
@@ -1295,6 +1321,7 @@ fn render_markdown_blocks(
                 } else {
                     render_command_card(
                         *card_counter,
+                        total_cards,
                         code_content,
                         fence_tag,
                         panel_width,
@@ -1327,7 +1354,7 @@ fn render_markdown_blocks(
     }
 
     if !remaining.trim().is_empty() {
-        render_text_lines(remaining, lines, leading_prefix.take());
+        render_text_lines(remaining, panel_width, lines, leading_prefix.take());
     }
 }
 
@@ -1589,7 +1616,12 @@ fn render_pinned_prompt(
 
 
 /// Renders a sequence of markdown lines with automatic grouping of markdown tables
-fn render_text_lines(text: &str, lines: &mut Vec<Line<'static>>, mut leading_prefix: Option<&str>) {
+fn render_text_lines(
+    text: &str,
+    panel_width: u16,
+    lines: &mut Vec<Line<'static>>,
+    mut leading_prefix: Option<&str>,
+) {
     let mut current_table_lines: Vec<&str> = Vec::new();
 
     for line in text.lines() {
@@ -1608,7 +1640,7 @@ fn render_text_lines(text: &str, lines: &mut Vec<Line<'static>>, mut leading_pre
 
         // Flush any accumulated table lines
         if !current_table_lines.is_empty() {
-            render_table_block(&current_table_lines, lines);
+            render_table_block(&current_table_lines, panel_width, lines);
             current_table_lines.clear();
         }
 
@@ -1642,12 +1674,13 @@ fn render_text_lines(text: &str, lines: &mut Vec<Line<'static>>, mut leading_pre
     }
 
     if !current_table_lines.is_empty() {
-        render_table_block(&current_table_lines, lines);
+        render_table_block(&current_table_lines, panel_width, lines);
     }
 }
 
-/// Renders a markdown table with beautiful borders, cyan headers, and aligned columns
-fn render_table_block(raw_table_lines: &[&str], lines: &mut Vec<Line<'static>>) {
+/// Renders a markdown table with beautiful borders, cyan headers, full width expansion,
+/// and clean multiline word-wrapping so cells are never truncated.
+fn render_table_block(raw_table_lines: &[&str], panel_width: u16, lines: &mut Vec<Line<'static>>) {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut has_separator = false;
 
@@ -1679,12 +1712,120 @@ fn render_table_block(raw_table_lines: &[&str], lines: &mut Vec<Line<'static>>) 
         return;
     }
 
-    let max_col_w = 30usize;
-    let mut col_widths = vec![0usize; num_cols];
+    // Normalize rows to all have num_cols
+    for row in &mut rows {
+        while row.len() < num_cols {
+            row.push(String::new());
+        }
+    }
+
+    // Overhead for borders: "│ " (2) + " │" (2) + (num_cols - 1) * " │ " (3)
+    let border_overhead = 4 + if num_cols > 1 { (num_cols - 1) * 3 } else { 0 };
+
+    // Available content width: leave 2 chars margin for padding
+    let target_total_w = (panel_width as usize)
+        .saturating_sub(2)
+        .max(num_cols * 6 + border_overhead);
+    let content_budget = target_total_w.saturating_sub(border_overhead);
+
+    // Measure natural width of each column (without artificial truncation)
+    let mut natural_widths = vec![0usize; num_cols];
+    let mut min_widths = vec![4usize; num_cols];
+
     for row in &rows {
-        for (col_idx, cell) in row.iter().enumerate() {
-            let w = visual_cell_width(cell).min(max_col_w);
-            col_widths[col_idx] = col_widths[col_idx].max(w);
+        for (c, cell) in row.iter().enumerate() {
+            let w = visual_cell_width(cell);
+            natural_widths[c] = natural_widths[c].max(w);
+            for word in cell.split_whitespace() {
+                min_widths[c] = min_widths[c].max(visual_cell_width(word));
+            }
+        }
+    }
+
+    // Cap min_widths so an unusually long URL or string doesn't monopolize the table
+    for w in &mut min_widths {
+        *w = (*w).clamp(4, 30);
+    }
+
+    let total_natural: usize = natural_widths.iter().sum();
+    let mut col_widths = vec![0usize; num_cols];
+
+    if total_natural <= content_budget {
+        // Table fits comfortably within content budget!
+        // Expand wide columns to use the available panel width rather than leaving a tiny table.
+        let extra = content_budget - total_natural;
+        let wide_col_count = natural_widths.iter().filter(|&&w| w > 12).count();
+
+        if extra > 0 && wide_col_count > 0 {
+            let per_wide = extra / wide_col_count;
+            let mut remainder = extra % wide_col_count;
+            for c in 0..num_cols {
+                if natural_widths[c] > 12 {
+                    let bonus = per_wide
+                        + if remainder > 0 {
+                            remainder -= 1;
+                            1
+                        } else {
+                            0
+                        };
+                    col_widths[c] = natural_widths[c] + bonus;
+                } else {
+                    col_widths[c] = natural_widths[c];
+                }
+            }
+        } else if extra > 0 {
+            // All columns are narrow: distribute extra evenly across all columns
+            let per_col = extra / num_cols;
+            let mut remainder = extra % num_cols;
+            for c in 0..num_cols {
+                let bonus = per_col
+                    + if remainder > 0 {
+                        remainder -= 1;
+                        1
+                    } else {
+                        0
+                    };
+                col_widths[c] = natural_widths[c] + bonus;
+            }
+        } else {
+            col_widths.copy_from_slice(&natural_widths);
+        }
+    } else {
+        // Table exceeds content budget: shrink wide columns while respecting min_widths
+        // Columns <= 12 chars keep their natural width if possible.
+        let mut remaining_budget = content_budget;
+        let mut flex_cols = Vec::new();
+
+        for c in 0..num_cols {
+            if natural_widths[c] <= 12 && remaining_budget >= natural_widths[c] {
+                col_widths[c] = natural_widths[c];
+                remaining_budget -= natural_widths[c];
+            } else {
+                flex_cols.push(c);
+            }
+        }
+
+        if flex_cols.is_empty() {
+            // Edge case: all columns were <= 12 but sum exceeded budget
+            flex_cols = (0..num_cols).collect();
+            remaining_budget = content_budget;
+        }
+
+        let flex_natural_sum: usize = flex_cols.iter().map(|&c| natural_widths[c]).sum();
+        let flex_count = flex_cols.len();
+
+        let mut assigned = 0;
+        for (i, &c) in flex_cols.iter().enumerate() {
+            let share = (natural_widths[c] * remaining_budget)
+                .checked_div(flex_natural_sum)
+                .unwrap_or(remaining_budget / flex_count);
+            let w = share.max(min_widths[c]).max(4);
+            if i + 1 == flex_count {
+                col_widths[c] = remaining_budget.saturating_sub(assigned).max(w);
+            } else {
+                col_widths[c] = w;
+                assigned += w;
+            }
         }
     }
 
@@ -1693,36 +1834,57 @@ fn render_table_block(raw_table_lines: &[&str], lines: &mut Vec<Line<'static>>) 
 
     for (row_idx, row) in rows.iter().enumerate() {
         let is_header = has_separator && row_idx == 0;
-        let mut spans = Vec::new();
+        let cell_style = if is_header {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
 
-        spans.push(Span::styled("│ ", border_style));
-
-        for (col_idx, &w) in col_widths.iter().enumerate() {
-            let cell = row.get(col_idx).map(|s| s.as_str()).unwrap_or("");
-            let (truncated_cell, cell_w) = truncate_table_cell(cell, w);
-            let pad_right = w.saturating_sub(cell_w);
-
-            let cell_style = if is_header {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::White)
-            };
-
-            spans.extend(parse_inline_spans(&truncated_cell, cell_style));
-            if pad_right > 0 {
-                spans.push(Span::raw(" ".repeat(pad_right)));
-            }
-
-            if col_idx + 1 < num_cols {
-                spans.push(Span::styled(" │ ", border_style));
-            } else {
-                spans.push(Span::styled(" │", border_style));
-            }
+        // Wrap each cell's text into lines fitting col_widths[c]
+        let mut wrapped_cells: Vec<Vec<String>> = Vec::with_capacity(num_cols);
+        for (c, cell) in row.iter().enumerate() {
+            let w = col_widths[c].max(1);
+            wrapped_cells.push(wrap_cell_text(cell, w));
         }
 
-        lines.push(Line::from(spans));
+        let row_height = wrapped_cells
+            .iter()
+            .map(|lines| lines.len())
+            .max()
+            .unwrap_or(1);
+
+        for line_idx in 0..row_height {
+            let mut spans = Vec::new();
+            spans.push(Span::styled("│ ", border_style));
+
+            for col_idx in 0..num_cols {
+                let col_w = col_widths[col_idx];
+                let cell_line_text = wrapped_cells[col_idx]
+                    .get(line_idx)
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+
+                let cell_spans = parse_inline_spans(cell_line_text, cell_style);
+                let rendered_w: usize =
+                    cell_spans.iter().map(|s| str_visual_width(&s.content)).sum();
+                let pad_right = col_w.saturating_sub(rendered_w);
+
+                spans.extend(cell_spans);
+                if pad_right > 0 {
+                    spans.push(Span::raw(" ".repeat(pad_right)));
+                }
+
+                if col_idx + 1 < num_cols {
+                    spans.push(Span::styled(" │ ", border_style));
+                } else {
+                    spans.push(Span::styled(" │", border_style));
+                }
+            }
+
+            lines.push(Line::from(spans));
+        }
 
         if is_header {
             let mut sep_spans = Vec::new();
@@ -1742,23 +1904,57 @@ fn render_table_block(raw_table_lines: &[&str], lines: &mut Vec<Line<'static>>) 
     push_blank_line(lines);
 }
 
-fn truncate_table_cell(text: &str, max_w: usize) -> (String, usize) {
-    let w = visual_cell_width(text);
-    if w <= max_w {
-        return (text.to_string(), w);
+fn wrap_cell_text(text: &str, max_w: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return vec![String::new()];
     }
-    let mut out = String::new();
-    let mut cur_w = 0;
-    for c in text.chars() {
-        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
-        if cur_w + cw + 1 > max_w {
-            break;
+
+    if visual_cell_width(trimmed) <= max_w {
+        return vec![trimmed.to_string()];
+    }
+
+    let mut result = Vec::new();
+    let mut cur_line = String::new();
+    let mut cur_w = 0usize;
+
+    for word in trimmed.split_whitespace() {
+        let word_w = visual_cell_width(word);
+        if word_w > max_w {
+            if !cur_line.is_empty() {
+                result.push(std::mem::take(&mut cur_line));
+                cur_w = 0;
+            }
+            for chunk in wrap_wide_word(word, max_w) {
+                result.push(chunk);
+                cur_w = 0;
+            }
+            continue;
         }
-        out.push(c);
-        cur_w += cw;
+
+        if cur_line.is_empty() {
+            cur_line.push_str(word);
+            cur_w = word_w;
+        } else if cur_w + 1 + word_w <= max_w {
+            cur_line.push(' ');
+            cur_line.push_str(word);
+            cur_w += 1 + word_w;
+        } else {
+            result.push(std::mem::take(&mut cur_line));
+            cur_line.push_str(word);
+            cur_w = word_w;
+        }
     }
-    out.push('…');
-    (out, cur_w + 1)
+
+    if !cur_line.is_empty() {
+        result.push(cur_line);
+    }
+
+    if result.is_empty() {
+        vec![String::new()]
+    } else {
+        result
+    }
 }
 
 fn visual_cell_width(cell: &str) -> usize {
@@ -2196,10 +2392,10 @@ fn render_framed_snippet_box(
         Span::styled("  │", Style::default().fg(outer_border_color)),
     ]));
 
-    // 6.5 Footer action row inside outer card (e.g. [ Alt + Shift + C ] Copier le code)
+    // 6.5 Footer action row inside outer card (e.g. [ Ctrl + Shift + C ] Copier le code)
     if let Some(lang) = lang {
         let btn_border_color = Color::Rgb(60, 120, 180);
-        let key_text = "Alt + Shift + C";
+        let key_text = "Ctrl + Shift + C";
         let usable_w = card_total_w.saturating_sub(6);
         let label_text = if usable_w >= 38 {
             lang.t(I18nKey::CodeSnippetActionCopy)
@@ -2302,6 +2498,7 @@ fn render_code_snippet_box(
 /// Renders a command proposal with modern rounded boxed presentation and action pill matching Screenshot 2
 fn render_command_card(
     card_idx: usize,
+    total_cards: usize,
     cmd: &str,
     _tag: &str,
     panel_width: u16,
@@ -2458,7 +2655,11 @@ fn render_command_card(
 
     let exec_label = lang.t(I18nKey::CommandCardActionExecute);
     let copy_label = lang.t(I18nKey::CommandCardActionCopy);
-    let exec_key = format!("Alt + {}", card_idx);
+    let exec_key = if total_cards <= 1 {
+        lang.t(I18nKey::CommandCardKeySingleExecute).to_string()
+    } else {
+        format!("Alt + {}", card_idx)
+    };
     let copy_key = format!("Alt + Shift + {}", card_idx);
 
     let exec_btn_color = Color::Rgb(180, 130, 30);
@@ -3412,7 +3613,26 @@ mod recovered_regression_tests {
         );
         let joined2 = spans_text(&lines2);
         assert!(joined2.contains("COMMANDE #1"), "{joined2}");
-        assert!(joined2.contains("Alt + 1"), "{joined2}");
+        assert!(joined2.contains("Entrée"), "{joined2}");
+
+        // With multiple proposals, Alt + 1 and Alt + 2 are rendered
+        let multi_text = "cmd 1:\n```bash\necho one\n```\ncmd 2:\n```bash\necho two\n```\n";
+        let mut lines3 = Vec::new();
+        let mut counter3 = 0usize;
+        render_markdown_blocks(
+            multi_text,
+            80,
+            crate::i18n::Language::Fr,
+            &mut lines3,
+            None,
+            &mut counter3,
+            None,
+        );
+        let joined3 = spans_text(&lines3);
+        assert!(joined3.contains("COMMANDE #1"), "{joined3}");
+        assert!(joined3.contains("COMMANDE #2"), "{joined3}");
+        assert!(joined3.contains("Alt + 1"), "{joined3}");
+        assert!(joined3.contains("Alt + 2"), "{joined3}");
     }
 
     /// The reconstructed visual-row splitter must agree with ratatui's own wrapped
@@ -3586,7 +3806,7 @@ mod recovered_regression_tests {
     }
 
     #[test]
-    fn render_code_snippet_box_displays_alt_shift_c_badge() {
+    fn render_code_snippet_box_displays_ctrl_shift_c_badge() {
         use super::render_code_snippet_box;
         use crate::i18n::Language;
 
@@ -3603,8 +3823,8 @@ mod recovered_regression_tests {
             .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
             .collect();
         assert!(
-            full_text.contains("Alt + Shift + C"),
-            "Code snippet box should render the Alt + Shift + C shortcut badge"
+            full_text.contains("Ctrl + Shift + C"),
+            "Code snippet box should render the Ctrl + Shift + C shortcut badge"
         );
         assert!(
             full_text.contains("Copier le code"),
@@ -3624,13 +3844,64 @@ mod recovered_regression_tests {
             .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
             .collect();
         assert!(
-            full_text_en.contains("Alt + Shift + C"),
-            "Code snippet box should render the Alt + Shift + C shortcut badge"
+            full_text_en.contains("Ctrl + Shift + C"),
+            "Code snippet box should render the Ctrl + Shift + C shortcut badge"
         );
         assert!(
             full_text_en.contains("Copy code"),
             "Code snippet box should render the copy action label in English"
         );
+    }
+
+    #[test]
+    fn render_markdown_table_expands_and_wraps_cells() {
+        use super::render_table_block;
+
+        let rows = [
+            "| Service | Status | Description / Notes |",
+            "|---|---|---|",
+            "| nginx | ✅ Actif | Reverse proxy forwarding traffic to backend port 8080 smoothly without errors |",
+            "| mariadb | ❌ Inactif | Database service failed to bind socket /run/mysqld/mysqld.sock after crash |",
+        ];
+
+        let mut lines = Vec::new();
+        let panel_width = 70u16;
+        render_table_block(&rows, panel_width, &mut lines);
+
+        assert!(!lines.is_empty(), "Table should produce rendered lines");
+
+        let rendered: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect();
+
+        // Check border characters exist
+        assert!(rendered.iter().any(|l| l.contains('│')));
+        assert!(rendered.iter().any(|l| l.contains('├') && l.contains('┼') && l.contains('┤')));
+
+        // Check text content is present
+        assert!(rendered.iter().any(|l| l.contains("nginx")));
+        assert!(rendered.iter().any(|l| l.contains("✅ Actif")));
+        assert!(rendered.iter().any(|l| l.contains("mariadb")));
+        assert!(rendered.iter().any(|l| l.contains("❌ Inactif")));
+
+        // Check that long cell was wrapped across multiple lines
+        assert!(rendered.iter().any(|l| l.contains("Reverse proxy forwarding")));
+        assert!(rendered.iter().any(|l| l.contains("without errors") || l.contains("8080")));
+
+        // Verify visual width of every table row is consistent and does not overflow panel
+        for (idx, line) in rendered.iter().enumerate() {
+            if line.contains('│') || line.contains('┌') || line.contains('├') || line.contains('└') {
+                let vis_len = line.chars().count();
+                assert!(
+                    vis_len <= panel_width as usize + 2,
+                    "Line {} exceeds budget: len={} text={}",
+                    idx,
+                    vis_len,
+                    line
+                );
+            }
+        }
     }
 }
 

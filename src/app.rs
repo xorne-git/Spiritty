@@ -1963,6 +1963,28 @@ impl App {
         let input = self.chat_input.trim().to_string();
         let has_pending_image = self.pending_image.is_some();
         if (input.is_empty() && !has_pending_image) || self.agent.is_generating {
+            if input.is_empty() && !has_pending_image && !self.agent.is_generating {
+                let proposals = self.all_command_proposals();
+                if proposals.len() == 1 {
+                    self.consecutive_auto_proposals = 0;
+                    self.chat_input.clear();
+                    self.cursor_pos = 0;
+                    self.chat_input_scroll.set(0);
+                    self.history_index = None;
+                    self.input_draft.clear();
+                    self.execute_command_by_index(0, true);
+                    return;
+                } else if proposals.len() > 1 {
+                    let lang = self.config.get_language();
+                    let msg = format!(
+                        "{}{}",
+                        lang.t(I18nKey::ToastMultipleCommandsChoose),
+                        proposals.len()
+                    );
+                    self.set_toast(msg);
+                    return;
+                }
+            }
             return;
         }
 
@@ -3224,35 +3246,32 @@ impl App {
             return;
         }
 
-        // 6. Ctrl+V — SMART paste, global (works from BOTH panes). The app reads the
-        // clipboard itself (not via the terminal's paste binding, which Ghostty captures for
-        // Ctrl+Shift+V, and not by forwarding Ctrl+V to the PTY — which would inject the
-        // file URI on a remote SSH session). If the clipboard holds an IMAGE it is attached
+        // 6. Ctrl+V and Ctrl+Shift+V — SMART paste, global (works from BOTH panes).
+        // The app reads the clipboard itself. If the clipboard holds an IMAGE it is attached
         // (PasteImage → half-block preview) and focus moves to chat; else the TEXT is pasted
         // into the active pane. Runs on a background thread so a hung clipboard manager can
         // never freeze the UI.
         let is_term_alt = self.focus == Focus::Terminal && self.pty().is_alternate_screen();
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::SHIFT)
-            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
-            && is_term_alt
-        {
-            // Do not intercept: let vim / alternate screen receive Ctrl+V (^V)
-        } else if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
-        {
-            let paste_tx = self.event_tx.clone();
-            crate::system::clipboard::spawn_smart_paste_request(move |payload| match payload {
-                Some(crate::system::clipboard::ClipboardPayload::Image(img)) => {
-                    let _ = paste_tx.send(AppEvent::PasteImage(img));
-                }
-                Some(crate::system::clipboard::ClipboardPayload::Text(text)) => {
-                    // Already the smart-read result → insert verbatim, no re-detection.
-                    let _ = paste_tx.send(AppEvent::PasteInto(text));
-                }
-                None => {}
-            });
-            return;
+        let is_ctrl_v = key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'));
+        if is_ctrl_v {
+            let is_shift = key.modifiers.contains(KeyModifiers::SHIFT);
+            if is_term_alt && !is_shift {
+                // Do not intercept: let vim / alternate screen receive Ctrl+V (^V)
+            } else {
+                let paste_tx = self.event_tx.clone();
+                crate::system::clipboard::spawn_smart_paste_request(move |payload| match payload {
+                    Some(crate::system::clipboard::ClipboardPayload::Image(img)) => {
+                        let _ = paste_tx.send(AppEvent::PasteImage(img));
+                    }
+                    Some(crate::system::clipboard::ClipboardPayload::Text(text)) => {
+                        // Already the smart-read result → insert verbatim, no re-detection.
+                        let _ = paste_tx.send(AppEvent::PasteInto(text));
+                    }
+                    None => {}
+                });
+                return;
+            }
         }
 
         // Ctrl+Shift+C (when passed through by enhanced keyboard protocol): copy Markdown code block
@@ -3264,20 +3283,6 @@ impl App {
                 let lang = self.config.get_language();
                 self.set_toast(lang.t(I18nKey::ToastNoCodeBlockFound).to_string());
             }
-            return;
-        }
-
-        // Ctrl+Shift+V (fallback kept for emulators that let it through): attach an image.
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && key.modifiers.contains(KeyModifiers::SHIFT)
-            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
-        {
-            let paste_tx = self.event_tx.clone();
-            crate::system::clipboard::spawn_image_paste_request(move |image| {
-                if let Some(image) = image {
-                    let _ = paste_tx.send(AppEvent::PasteImage(image));
-                }
-            });
             return;
         }
 
@@ -3390,6 +3395,7 @@ impl App {
             } = capture.tick(shell_has_hooks)
             {
                 let needs_sigint = summary.contains("Aucune sortie capturée")
+                    || summary.contains("signal Ctrl+C envoyé")
                     || summary.trim_end().ends_with("\n>");
                 self.active_pty_tool = None;
                 if needs_sigint {
@@ -5899,8 +5905,39 @@ pub fn clean_multiline_command(command: &str) -> String {
         return String::new();
     }
 
-    let has_shebang = raw_lines.iter().any(|l| l.starts_with("#!"));
-    let has_bash_keywords = raw_lines.iter().any(|l| {
+    // Pre-pass: coalesce backslash-continued lines `\` into single logical lines
+    let mut coalesced: Vec<String> = Vec::new();
+    let mut pending_continuation = String::new();
+
+    for line in raw_lines {
+        let mut l = line.trim();
+        let mut has_bs = false;
+        while l.ends_with('\\')
+            && !l.ends_with(r"\(")
+            && !l.ends_with(r"\)")
+            && !l.ends_with(r"\;")
+        {
+            l = l[..l.len() - 1].trim_end();
+            has_bs = true;
+        }
+
+        if pending_continuation.is_empty() {
+            pending_continuation.push_str(l);
+        } else {
+            pending_continuation.push(' ');
+            pending_continuation.push_str(l);
+        }
+
+        if !has_bs {
+            coalesced.push(std::mem::take(&mut pending_continuation));
+        }
+    }
+    if !pending_continuation.is_empty() {
+        coalesced.push(pending_continuation);
+    }
+
+    let has_shebang = coalesced.iter().any(|l| l.starts_with("#!"));
+    let has_bash_keywords = coalesced.iter().any(|l| {
         l.starts_with("while ")
             || l.starts_with("for ")
             || l.starts_with("if [")
@@ -5912,40 +5949,30 @@ pub fn clean_multiline_command(command: &str) -> String {
             || *l == "done"
             || *l == "fi"
             || l.contains("IFS=")
-            || (l.contains('=')
-                && !l.starts_with("echo ")
-                && !l.starts_with("printf ")
-                && l.split('=')
-                    .next()
-                    .map(|v| v.chars().all(|c| c.is_alphanumeric() || c == '_'))
-                    .unwrap_or(false))
     });
 
     if has_shebang || has_bash_keywords {
-        let script_lines: Vec<&str> = raw_lines
-            .into_iter()
+        let script_lines: Vec<&str> = coalesced
+            .iter()
+            .map(|s| s.as_str())
             .filter(|l| !l.starts_with("#!"))
             .collect();
         return script_lines.join("\n");
     }
 
-    let lines: Vec<&str> = raw_lines
-        .into_iter()
+    let lines: Vec<&str> = coalesced
+        .iter()
+        .map(|s| s.as_str())
         .filter(|l| !l.starts_with('#'))
         .collect();
 
     let mut result = String::new();
     for (i, line) in lines.iter().enumerate() {
-        let mut l = line.trim();
-        // Strip trailing line-continuation backslashes (but not \( or escaped chars)
-        while l.ends_with('\\') && !l.ends_with(r"\(") && !l.ends_with(r"\)") && !l.ends_with(r"\;")
-        {
-            l = l[..l.len() - 1].trim();
-        }
+        let l = line.trim();
 
         if i > 0 {
             let prev_trimmed = result.trim_end();
-            // If the previous line didn't end with a chaining operator, pipe, or open paren, insert ' && '
+            // If the previous line didn't end with a chaining operator, pipe, or open paren, insert separator
             let is_open_expr = prev_trimmed.ends_with('(')
                 || prev_trimmed.ends_with(r"\(")
                 || prev_trimmed.ends_with('{')
@@ -5955,14 +5982,44 @@ pub fn clean_multiline_command(command: &str) -> String {
                 || l.starts_with('}')
                 || l.starts_with(']');
 
-            if !prev_trimmed.ends_with("&&")
+            if l.starts_with("&&")
+                || l.starts_with("||")
+                || l.starts_with('|')
+                || l.starts_with(';')
+            {
+                result.push(' ');
+            } else if !prev_trimmed.ends_with("&&")
                 && !prev_trimmed.ends_with("||")
                 && !prev_trimmed.ends_with('|')
                 && !prev_trimmed.ends_with(';')
                 && !prev_trimmed.ends_with('&')
                 && !is_open_expr
             {
-                result.push_str(" && ");
+                let prev_lower = prev_trimmed.to_lowercase();
+                let is_inspection = prev_lower.starts_with("echo \"===")
+                    || prev_lower.starts_with("echo '===")
+                    || prev_lower.starts_with("echo ===")
+                    || prev_lower.starts_with("echo \"---")
+                    || prev_lower.starts_with("echo '---")
+                    || prev_lower.starts_with("grep ")
+                    || prev_lower.starts_with("sudo grep ")
+                    || prev_lower.starts_with("pgrep ")
+                    || prev_lower.starts_with("sudo pgrep ")
+                    || prev_lower.starts_with("systemctl is-")
+                    || prev_lower.starts_with("dpkg ")
+                    || prev_lower.starts_with("sudo dpkg ")
+                    || prev_lower.starts_with("ldconfig ")
+                    || prev_lower.starts_with("diff ")
+                    || prev_lower.starts_with("comm ")
+                    || prev_lower.starts_with("test ")
+                    || prev_lower.starts_with("[ ")
+                    || prev_lower.starts_with("[[ ");
+
+                if is_inspection {
+                    result.push_str("; ");
+                } else {
+                    result.push_str(" && ");
+                }
             } else {
                 result.push(' ');
             }
@@ -6040,6 +6097,26 @@ pub fn sanitize_bash_command_syntax(cmd: &str) -> String {
     out
 }
 
+fn is_xml_closing_tag(l: &str) -> bool {
+    if let Some(rest) = l.strip_prefix("</") {
+        if let Some(tag) = rest.strip_suffix('>') {
+            return !tag.is_empty()
+                && tag
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == ':');
+        }
+    }
+    false
+}
+
+fn is_markdown_table_line(l: &str) -> bool {
+    if !l.starts_with('|') || l.starts_with("||") {
+        return false;
+    }
+    let rest = l[1..].trim_start();
+    l.ends_with('|') || rest.starts_with("---") || rest.starts_with(":--")
+}
+
 fn is_clean_command_line(line: &str) -> bool {
     let l = line.trim();
     if l.is_empty()
@@ -6057,9 +6134,9 @@ fn is_clean_command_line(line: &str) -> bool {
         || l.starts_with('✔')
         || l.starts_with('✅')
         || l.starts_with('❌')
-        || l.starts_with('>')
-        || l.starts_with('|')
-        || l.starts_with("</")
+        || (l.starts_with('>') && (l == ">" || l.starts_with("> ")))
+        || is_markdown_table_line(l)
+        || is_xml_closing_tag(l)
     {
         return false;
     }
@@ -7003,8 +7080,8 @@ mod tests {
             pending_utf8: Vec::new(),
             sentinel_pending: None,
             sentinel_scan_upto: 0,
-            start_time: Instant::now() - Duration::from_secs(50),
-            last_output_time: Instant::now() - Duration::from_secs(49),
+            start_time: Instant::now() - Duration::from_secs(100),
+            last_output_time: Instant::now() - Duration::from_secs(99),
             auto_prompt: false,
             truncated: false,
             overflow_bytes: 0,
@@ -7656,5 +7733,66 @@ mod tests {
             attachments: Vec::new(),
         });
         assert!(app.all_command_proposals().is_empty());
+    }
+
+    #[tokio::test]
+    async fn single_command_proposal_executed_via_enter_on_empty_prompt() {
+        use super::{App, ChatMessage, MessageRole};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(event_tx, 24, 80).expect("create app");
+
+        app.messages.push(ChatMessage {
+            role: MessageRole::Assistant,
+            content: "Vérifions l'espace disque :\n```bash\ndf -h /\n```".to_string(),
+            command_proposal: Some("df -h /".to_string()),
+            attachments: Vec::new(),
+        });
+
+        assert_eq!(app.all_command_proposals().len(), 1);
+        assert!(app.chat_input.is_empty());
+
+        // Press Enter with empty chat input
+        let enter_key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_key(enter_key);
+
+        // Verify that the command was executed into terminal
+        assert!(app.active_pty_tool.is_some());
+        assert!(app.messages.iter().any(|m| m.content.contains("df -h /")));
+    }
+
+    #[tokio::test]
+    async fn multiple_command_proposals_require_alt_1_or_2_and_enter_shows_toast() {
+        use super::{App, ChatMessage, MessageRole};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(event_tx, 24, 80).expect("create app");
+
+        app.messages.push(ChatMessage {
+            role: MessageRole::Assistant,
+            content: "Deux options :\n```bash\nfree -m\n```\n```bash\nvmstat 1 5\n```".to_string(),
+            command_proposal: Some("free -m".to_string()),
+            attachments: Vec::new(),
+        });
+
+        assert_eq!(app.all_command_proposals().len(), 2);
+        assert!(app.chat_input.is_empty());
+
+        // Press Enter with empty input: must not execute, must show toast
+        let enter_key = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_key(enter_key);
+
+        assert!(app.active_pty_tool.is_none());
+        assert!(app.toast_message.is_some());
+        let toast = &app.toast_message.as_ref().unwrap().1;
+        assert!(toast.contains("Alt+1 à Alt+2") || toast.contains("Alt+1 to Alt+2"));
+
+        // Pressing Alt + 2 executes option #2
+        let alt_2 = KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT);
+        app.handle_key(alt_2);
+        assert!(app.active_pty_tool.is_some());
+        assert!(app.messages.iter().any(|m| m.content.contains("vmstat 1 5")));
     }
 }

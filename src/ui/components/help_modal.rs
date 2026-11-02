@@ -382,12 +382,12 @@ fn build_help_lines(lang: Language, width: usize) -> Vec<Line<'static>> {
     ));
 
     let mut exec_cmd = key_pill(
-        format!("{} + 1..9", lang.t(I18nKey::HelpKeyAlt)),
+        if lang == Language::Fr { "Entrée" } else { "Enter" },
         Color::Yellow,
     );
     exec_cmd.push(Span::raw(lang.t(I18nKey::HelpKeyOr)));
     exec_cmd.extend(key_pill(
-        format!("{} + X", lang.t(I18nKey::HelpKeyAlt)),
+        format!("{} + 1..9", lang.t(I18nKey::HelpKeyAlt)),
         Color::Yellow,
     ));
     lines.push(make_help_row(
@@ -411,10 +411,12 @@ fn build_help_lines(lang: Language, width: usize) -> Vec<Line<'static>> {
         key_col_w,
     ));
 
-    let copy_code = key_pill(
+    let mut copy_code = key_pill("Ctrl + Shift + C", Color::Cyan);
+    copy_code.push(Span::raw(lang.t(I18nKey::HelpKeyOr)));
+    copy_code.extend(key_pill(
         format!("{} + Shift + C", lang.t(I18nKey::HelpKeyAlt)),
         Color::Cyan,
-    );
+    ));
     lines.push(make_help_row(
         copy_code,
         lang.t(I18nKey::HelpDescCopyCodeBlock),

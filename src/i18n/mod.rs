@@ -280,7 +280,9 @@ pub enum I18nKey {
     // Command card & snippet actions
     CommandCardActionExecute,
     CommandCardActionCopy,
+    CommandCardKeySingleExecute,
     CodeSnippetActionCopy,
+    ToastMultipleCommandsChoose,
 
     // Help Modal
     HelpDescExecuteCommand,
