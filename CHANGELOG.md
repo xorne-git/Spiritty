@@ -15,6 +15,10 @@ This changelog follows the [Keep a Changelog](https://keepachangelog.com/fr/1.1.
 
 ## Unreleased
 
+---
+
+## v0.12.4 — 2026-11-02
+
 ### Fixed
 - **Isolation et fiabilité du presse-papier Wayland (`wl-copy`) et du collage (`Ctrl+Shift+V`)** :
   - **Priorité exclusive aux utilitaires natifs (`wl-copy`) sans écrasement par arboard** : `write_native_clipboard` retourne désormais un booléen et n'invoque `arboard` qu'en repli si les utilitaires natifs (`wl-copy`, `xclip`/`xsel`, `pbcopy`) sont absents ou échouent, évitant que le thread data-control d'`arboard` n'invalide immédiatement le démon `wl-copy` sous Wayland / Hyprland. `pipe_to_command` vide explicitement son tampon (`flush()`) avant fermeture.
