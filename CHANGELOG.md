@@ -15,6 +15,9 @@ This changelog follows the [Keep a Changelog](https://keepachangelog.com/fr/1.1.
 
 ## Unreleased
 
+### Changed
+- **Durcissement interne** : remplacement des derniers `unwrap()` gardés par des alternatives sûres dans le code applicatif (`is_some_and`, `is_none_or`, `filter` sur `Option`) dans `ensure_non_interactive_command` et le rendu des blocs de réflexion ; correction d'un lint clippy (`bool_assert_comparison`) dans les tests.
+
 ---
 
 ## v0.12.4 — 2026-11-02

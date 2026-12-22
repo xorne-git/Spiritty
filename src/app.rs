@@ -6479,23 +6479,26 @@ pub fn ensure_non_interactive_command(cmd: &str) -> String {
                 let prefix_ok = if actual_idx == 0 {
                     true
                 } else {
-                    let prev_char = rest[..actual_idx].chars().last().unwrap();
-                    prev_char.is_whitespace()
-                        || prev_char == ';'
-                        || prev_char == '&'
-                        || prev_char == '|'
-                        || prev_char == '('
+                    rest[..actual_idx].chars().last().is_some_and(|prev_char| {
+                        prev_char.is_whitespace()
+                            || prev_char == ';'
+                            || prev_char == '&'
+                            || prev_char == '|'
+                            || prev_char == '('
+                    })
                 };
                 let next_idx = actual_idx + target.len();
                 let suffix_ok = if next_idx == rest.len() {
                     true
                 } else {
-                    let next_char = rest[next_idx..].chars().next().unwrap();
-                    next_char.is_whitespace()
+                    rest[next_idx..]
+                        .chars()
+                        .next()
+                        .is_some_and(|next_char| next_char.is_whitespace())
                 };
 
                 if prefix_ok && suffix_ok {
-                    if earliest_idx.is_none() || actual_idx < earliest_idx.unwrap() {
+                    if earliest_idx.is_none_or(|earliest| actual_idx < earliest) {
                         earliest_idx = Some(actual_idx);
                         target_word = target;
                         is_systemd = sysd;

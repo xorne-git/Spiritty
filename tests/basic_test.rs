@@ -1735,7 +1735,7 @@ async fn test_natural_approval_execution_lifecycle() {
     // Fulfill via execute_command_by_index directly
     assert!(app.execute_command_by_index(0, true));
     assert!(app.pending_tool_approval.is_none());
-    assert_eq!(approval_rx.try_recv().unwrap(), true);
+    assert!(approval_rx.try_recv().unwrap());
 }
 
 #[tokio::test]

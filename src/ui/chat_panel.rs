@@ -876,14 +876,12 @@ fn compose_assistant_message(
         "🧞 ".to_string()
     };
 
-    let has_valid_thought = parsed
+    let thought = parsed
         .thought
-        .as_ref()
-        .map(|t| !t.trim().is_empty())
-        .unwrap_or(false);
+        .as_deref()
+        .filter(|t| !t.trim().is_empty());
 
-    if has_valid_thought {
-        let thought = parsed.thought.as_ref().unwrap();
+    if let Some(thought) = thought {
         let marker = if thought_expanded { "▾" } else { "▸" };
         let label = if lang == Language::Fr {
             " 💭 Réflexion · "
